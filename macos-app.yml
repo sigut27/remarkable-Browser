@@ -1,0 +1,22 @@
+name: macOS-APP
+on: workflow_dispatch
+permissions:
+  contents: read
+jobs:
+  bauen:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: python -m pip install "rmscene>=0.8" pyinstaller certifi
+      - run: python bauen.py
+      - run: ditto -c -k --sequesterRsrc --keepParent dist/reMarkable-Browser.app dist/reMarkable-Browser-macOS.zip
+      - uses: actions/upload-artifact@v7
+        with:
+          name: reMarkable-Browser-macOS
+          path: |
+            dist/reMarkable-Browser-macOS.zip
+            dist/rmapi-LIZENZ.txt
+          if-no-files-found: error
