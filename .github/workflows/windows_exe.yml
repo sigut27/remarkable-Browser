@@ -1,0 +1,21 @@
+name: Windows-EXE
+on: workflow_dispatch
+permissions:
+  contents: read
+jobs:
+  bauen:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: python -m pip install "rmscene>=0.8" pyinstaller certifi
+      - run: python bauen.py
+      - uses: actions/upload-artifact@v7
+        with:
+          name: reMarkable-Browser-Windows
+          path: |
+            dist/reMarkable-Browser.exe
+            dist/rmapi-LIZENZ.txt
+          if-no-files-found: error
