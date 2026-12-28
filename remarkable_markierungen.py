@@ -65,10 +65,11 @@ STANDARD_VORLAGEN = {
 # Feste Farbnummern. 7 heißt in rmscene "RED", war im alten Programm aber Blau.
 FARBNUMMERN = {
     1: "grau", 3: "gelb", 4: "grün", 5: "pink", 6: "blau", 7: "blau",
-    8: "grau", 10: "grün", 11: "blau", 12: "pink", 13: "gelb",
+    8: "grau", 9: "gelb",  # 9 = Textmarker; ohne RGB-Wert ist es Gelb
+    10: "grün", 11: "blau", 12: "pink", 13: "gelb",
 }
 
-# Ungefähre RGB-Werte der Textmarker; die nächstliegende Farbe gewinnt.
+# RGB-Werte der Textmarker, wie das reMarkable sie speichert.
 RGB_FARBEN = {
     "gelb": (255, 237, 117),
     "grün": (172, 255, 133),
@@ -77,6 +78,16 @@ RGB_FARBEN = {
     "orange": (255, 195, 140),
     "grau": (199, 199, 198),
 }
+
+# Farbwerte, die zwei Gerätegenerationen für dieselbe Markerfarbe nutzen
+RGB_VARIANTEN = {
+    "gelb": ((251, 247, 25), (247, 232, 81)),
+    "grün": ((0, 255, 0), (161, 216, 125)),
+    "pink": ((255, 192, 203), (183, 130, 205)),
+    "blau": ((78, 105, 201), (139, 208, 229)),
+    "grau": ((144, 144, 144), (125, 125, 125)),
+}
+ALLE_FARBEN = {name: (ton, *RGB_VARIANTEN.get(name, ())) for name, ton in RGB_FARBEN.items()}
 
 
 @dataclass
@@ -88,17 +99,90 @@ class Markierung:
     rechtecke: list
 
 
-def bestimme_farbe(nummer: int, rgba, zusatzdaten: bytes) -> str:
-    """Farbname aus RGB-Wert (neue Geräteversionen) oder Farbnummer."""
-    # Ältere rmscene-Versionen liefern die Farbe nur als Rohdaten (BGRA).
-    if rgba is None and len(zusatzdaten) >= 6 and zusatzdaten[:2] == b"\xa4\x01":
-        b, g, r, a = zusatzdaten[2:6]
-        rgba = (r, g, b, a)
+def lies_glyph_felder(daten: bytes):
+    r"""Wertet Felder aus, die rmscene nicht liest: Nummer (2), Rechtecke (6) und
+    Farbwert (10, BGRA). Verweise auf den Text stehen als (0, 0, 0) in den Daten;
+    der erste solche Wert ist kein Farbwert, der zweite schon.
+    Liefert (Nummer, RGBA); beides None, wenn nichts Lesbares dabei ist.
+    """
+    pos = 0
+    nummer = rgba = None
+    schwarze_werte = 0
+
+    def varuint():
+        nonlocal pos
+        wert = schub = 0
+        while True:
+            byte = daten[pos]
+            pos += 1
+            wert |= (byte & 0x7F) << schub
+            schub += 7
+            if not byte & 0x80:
+                return wert
+
+    try:
+        while pos < len(daten):
+            kennung = varuint()
+            feld, typ = kennung >> 4, kennung & 0xF
+            if typ == 0x4:  # 4 Byte: Farbwert (10) oder Nummer (2)
+                roh = daten[pos:pos + 4]
+                pos += 4
+                if len(roh) < 4:
+                    break
+                b, g, r, a = roh
+                if feld == 10:
+                    # Ein schwarzer Wert auf Feld 10 ist selbst der Farbwert und
+                    # zugleich der Verweis auf den Text (die Nummer 8 steht für
+                    # Grün und wird als schwarzer Wert gespeichert).
+                    if (r, g, b) != (0, 0, 0) or schwarze_werte == 0:
+                        rgba = (r, g, b, a)
+                    schwarze_werte += 1
+                elif (r, g, b) != (0, 0, 0):
+                    rgba = (r, g, b, a)  # Farbwert ohne Feldnummer
+            elif typ == 0xF:  # Verweis (ID): ein Byte und eine Zahl variabler Länge
+                pos += 1
+                varuint()
+            elif typ == 0xC:  # Unterblock mit Längenangabe (Text, Rechtecke)
+                laenge = int.from_bytes(daten[pos:pos + 4], "little")
+                pos += 4 + laenge
+            elif typ == 0x1:
+                if feld == 2:
+                    nummer = daten[pos]
+                pos += 1
+            elif typ == 0x8:
+                pos += 8
+            else:
+                break  # unbekanntes Feld: ab hier ist nicht mehr sicher zu lesen
+    except (IndexError, ValueError):
+        pass
+    return nummer, rgba
+
+
+def ordne_farbe(rgba) -> str:
+    """Nächstliegende Markerfarbe zu einem RGB-Wert."""
+    return min(
+        ALLE_FARBEN,
+        key=lambda name: min(
+            sum((x - y) ** 2 for x, y in zip(ton, rgba[:3])) for ton in ALLE_FARBEN[name]
+        ),
+    )
+
+
+def bestimme_farbe(nummer, rgba, zusatzdaten: bytes) -> str:
+    """Farbname aus dem Farbwert (neue Geräteversionen) oder der Farbnummer.
+
+    Ein schwarzer Wert von rmscene ist ein Verweis auf den Text, keine Farbe;
+    dann ist der Wert im Feld 10 oder die Nummer maßgeblich.
+    """
+    if rgba == (0, 0, 0, 255):
+        rgba = None
+    if rgba is None:
+        gelesen, rgba = lies_glyph_felder(zusatzdaten)
+        nummer = gelesen if gelesen is not None else nummer
+        if rgba == (0, 0, 0, 255):  # Nummer 8 speichert Grün als Schwarz
+            rgba = None
     if rgba is not None:
-        return min(
-            RGB_FARBEN,
-            key=lambda name: sum((x - y) ** 2 for x, y in zip(RGB_FARBEN[name], rgba[:3])),
-        )
+        return ordne_farbe(rgba)
     return FARBNUMMERN.get(int(nummer), "unbekannt")
 
 
@@ -117,11 +201,13 @@ def lese_seite(datei: Path) -> list[Markierung]:
             text = " ".join(wert.text.split())
             if not text:
                 continue
-            farbe = bestimme_farbe(
-                wert.color,
-                getattr(wert, "color_rgba", None),
-                getattr(block, "extra_value_data", b"") or b"",
-            )
+            rgba = getattr(wert, "color_rgba", None)
+            zusatz = getattr(block, "extra_value_data", b"") or b""
+            nummer, gelesen = lies_glyph_felder(zusatz)
+            farbe = bestimme_farbe(nummer if nummer is not None else wert.color,
+                                   rgba or gelesen, zusatz)
+            log.info("%s | Nummer %s | RGBA %s", farbe,
+                     nummer if nummer is not None else int(wert.color), rgba or gelesen)
             markierungen.append(
                 Markierung(text, farbe, wert.start, wert.length or len(text), list(wert.rectangles))
             )
@@ -261,8 +347,11 @@ def main() -> int:
     p.add_argument("--seiten", action="store_true", help="Seitenzahlen ergänzen")
     p.add_argument("--einzeln", action="store_true", help="Zeilen nicht zusammenfügen")
     p.add_argument("--ueberschreiben", action="store_true", help="Ausgabe ersetzen statt anhängen")
+    p.add_argument("--diagnose", action="store_true", help="Farbwerte jeder Markierung anzeigen")
     args = p.parse_args()
     logging.basicConfig(level=logging.WARNING, format="%(levelname)s: %(message)s")
+    if args.diagnose:
+        log.setLevel(logging.INFO)
 
     try:
         vorlagen = lade_vorlagen(args.farben)
