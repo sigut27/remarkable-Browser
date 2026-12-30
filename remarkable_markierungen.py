@@ -23,9 +23,26 @@ from datetime import date
 from pathlib import Path
 
 from rmscene import read_blocks
+from rmscene.scene_items import PenColor
 from rmscene.scene_stream import SceneGlyphItemBlock
 
 log = logging.getLogger("markierungen")
+
+
+def _unbekannte_farbnummer(cls, wert):
+    """Lässt Farbnummern zu, die rmscene noch nicht kennt (z. B. 14 bis 16).
+
+    Sonst verwirft rmscene den ganzen Block und die Markierung fehlt im Export.
+    """
+    if not isinstance(wert, int):
+        return None
+    farbe = int.__new__(cls, wert)
+    farbe._name_ = f"FARBE_{wert}"
+    farbe._value_ = wert
+    return farbe
+
+
+PenColor._missing_ = classmethod(_unbekannte_farbnummer)
 
 
 def programmordner() -> Path:
@@ -63,10 +80,11 @@ STANDARD_VORLAGEN = {
 }
 
 # Feste Farbnummern. 7 heißt in rmscene "RED", war im alten Programm aber Blau.
+# 9 steht für "Farbe im RGB-Wert"; fehlt dieser, ist es Gelb.
 FARBNUMMERN = {
     1: "grau", 3: "gelb", 4: "grün", 5: "pink", 6: "blau", 7: "blau",
-    8: "grau", 9: "gelb",  # 9 = Textmarker; ohne RGB-Wert ist es Gelb
-    10: "grün", 11: "blau", 12: "pink", 13: "gelb",
+    8: "grau", 9: "gelb", 10: "grün", 11: "blau", 12: "pink", 13: "gelb",
+    14: "blau", 15: "orange", 16: "grau",
 }
 
 # RGB-Werte der Textmarker, wie das reMarkable sie speichert.
@@ -79,16 +97,6 @@ RGB_FARBEN = {
     "grau": (199, 199, 198),
 }
 
-# Farbwerte, die zwei Gerätegenerationen für dieselbe Markerfarbe nutzen
-RGB_VARIANTEN = {
-    "gelb": ((251, 247, 25), (247, 232, 81)),
-    "grün": ((0, 255, 0), (161, 216, 125)),
-    "pink": ((255, 192, 203), (183, 130, 205)),
-    "blau": ((78, 105, 201), (139, 208, 229)),
-    "grau": ((144, 144, 144), (125, 125, 125)),
-}
-ALLE_FARBEN = {name: (ton, *RGB_VARIANTEN.get(name, ())) for name, ton in RGB_FARBEN.items()}
-
 
 @dataclass
 class Markierung:
@@ -99,15 +107,9 @@ class Markierung:
     rechtecke: list
 
 
-def lies_glyph_felder(daten: bytes):
-    r"""Wertet Felder aus, die rmscene nicht liest: Nummer (2), Rechtecke (6) und
-    Farbwert (10, BGRA). Verweise auf den Text stehen als (0, 0, 0) in den Daten;
-    der erste solche Wert ist kein Farbwert, der zweite schon.
-    Liefert (Nummer, RGBA); beides None, wenn nichts Lesbares dabei ist.
-    """
+def lies_rgba(daten: bytes):
+    """Sucht den Farbwert (Feld 10, BGRA) in Daten, die ältere rmscene nicht auswerten."""
     pos = 0
-    nummer = rgba = None
-    schwarze_werte = 0
 
     def varuint():
         nonlocal pos
@@ -124,74 +126,43 @@ def lies_glyph_felder(daten: bytes):
         while pos < len(daten):
             kennung = varuint()
             feld, typ = kennung >> 4, kennung & 0xF
-            if typ == 0x4:  # 4 Byte: Farbwert (10) oder Nummer (2)
-                roh = daten[pos:pos + 4]
-                pos += 4
-                if len(roh) < 4:
-                    break
-                b, g, r, a = roh
-                if feld == 10:
-                    # Ein schwarzer Wert auf Feld 10 ist selbst der Farbwert und
-                    # zugleich der Verweis auf den Text (die Nummer 8 steht für
-                    # Grün und wird als schwarzer Wert gespeichert).
-                    if (r, g, b) != (0, 0, 0) or schwarze_werte == 0:
-                        rgba = (r, g, b, a)
-                    schwarze_werte += 1
-                elif (r, g, b) != (0, 0, 0):
-                    rgba = (r, g, b, a)  # Farbwert ohne Feldnummer
-            elif typ == 0xF:  # Verweis (ID): ein Byte und eine Zahl variabler Länge
+            if feld == 10 and typ == 0x4:
+                b, g, r, a = daten[pos:pos + 4]
+                return r, g, b, a
+            if typ == 0xF:  # ID: ein Byte und eine Zahl variabler Länge
                 pos += 1
                 varuint()
-            elif typ == 0xC:  # Unterblock mit Längenangabe (Text, Rechtecke)
-                laenge = int.from_bytes(daten[pos:pos + 4], "little")
-                pos += 4 + laenge
-            elif typ == 0x1:
-                if feld == 2:
-                    nummer = daten[pos]
-                pos += 1
-            elif typ == 0x8:
-                pos += 8
+            elif typ == 0xC:  # Unterblock mit Längenangabe
+                pos += 4 + int.from_bytes(daten[pos:pos + 4], "little")
+            elif typ in (0x1, 0x4, 0x8):
+                pos += typ
             else:
-                break  # unbekanntes Feld: ab hier ist nicht mehr sicher zu lesen
+                return None
     except (IndexError, ValueError):
         pass
-    return nummer, rgba
+    return None
 
 
-def ordne_farbe(rgba) -> str:
-    """Nächstliegende Markerfarbe zu einem RGB-Wert."""
-    return min(
-        ALLE_FARBEN,
-        key=lambda name: min(
-            sum((x - y) ** 2 for x, y in zip(ton, rgba[:3])) for ton in ALLE_FARBEN[name]
-        ),
-    )
+def bestimme_farbe(nummer: int, rgba) -> str:
+    """Farbname aus der Farbnummer; nur bei Nummer 9 zählt der RGB-Wert.
 
-
-def bestimme_farbe(nummer, rgba, zusatzdaten: bytes) -> str:
-    """Farbname aus dem Farbwert (neue Geräteversionen) oder der Farbnummer.
-
-    Ein schwarzer Wert von rmscene ist ein Verweis auf den Text, keine Farbe;
-    dann ist der Wert im Feld 10 oder die Nummer maßgeblich.
+    Bei den anderen Nummern steht im RGB-Wert oft nur Schwarz.
     """
-    if rgba == (0, 0, 0, 255):
-        rgba = None
-    if rgba is None:
-        gelesen, rgba = lies_glyph_felder(zusatzdaten)
-        nummer = gelesen if gelesen is not None else nummer
-        if rgba == (0, 0, 0, 255):  # Nummer 8 speichert Grün als Schwarz
-            rgba = None
-    if rgba is not None:
-        return ordne_farbe(rgba)
+    if nummer == 9 and rgba is not None and tuple(rgba[:3]) != (0, 0, 0):
+        return min(
+            RGB_FARBEN,
+            key=lambda name: sum((x - y) ** 2 for x, y in zip(RGB_FARBEN[name], rgba[:3])),
+        )
     return FARBNUMMERN.get(int(nummer), "unbekannt")
 
 
 def lese_seite(datei: Path) -> list[Markierung]:
     markierungen = []
+    unlesbar = 0
     with datei.open("rb") as f:
         for block in read_blocks(f):
             if type(block).__name__ == "UnreadableBlock":
-                log.warning("%s: ein Block war nicht lesbar", datei.name)
+                unlesbar += 1
                 continue
             if not isinstance(block, SceneGlyphItemBlock):
                 continue
@@ -202,15 +173,15 @@ def lese_seite(datei: Path) -> list[Markierung]:
             if not text:
                 continue
             rgba = getattr(wert, "color_rgba", None)
-            zusatz = getattr(block, "extra_value_data", b"") or b""
-            nummer, gelesen = lies_glyph_felder(zusatz)
-            farbe = bestimme_farbe(nummer if nummer is not None else wert.color,
-                                   rgba or gelesen, zusatz)
-            log.info("%s | Nummer %s | RGBA %s", farbe,
-                     nummer if nummer is not None else int(wert.color), rgba or gelesen)
+            if rgba is None:
+                rgba = lies_rgba(getattr(block, "extra_value_data", b"") or b"")
+            farbe = bestimme_farbe(wert.color, rgba)
+            log.info("%s | Nummer %d | RGBA %s | %s", farbe, int(wert.color), rgba, text[:30])
             markierungen.append(
                 Markierung(text, farbe, wert.start, wert.length or len(text), list(wert.rectangles))
             )
+    if unlesbar:
+        log.warning("%s: %d Blöcke waren nicht lesbar", datei.name, unlesbar)
     return sortiere(markierungen)
 
 
